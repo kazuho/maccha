@@ -232,6 +232,14 @@ async function fetchURL(input, signal) {
     }
 
     const contentType = resp.headers.get("content-type");
+    const isPDF = /^application\/pdf(?:;|$)/i.test(contentType) ||
+      (/\.pdf$/i.test(url.pathname) && (!contentType || /^application\/octet-stream(?:;|$)/i.test(contentType)));
+    if (input.asMarkdown && isPDF) {
+      const pdf = Buffer.from(await resp.arrayBuffer());
+      const body = await pdfToMarkdown(pdf, signal);
+      return await previewBody({status: resp.status, 'content-type': 'text/markdown', body});
+    }
+
     let body = await resp.text();
 
     if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
@@ -243,6 +251,36 @@ async function fetchURL(input, signal) {
   } catch (error) {
     return {error: error.cause?.message ?? error.message, code: error.cause?.code ?? error.code};
   }
+}
+
+async function pdfToMarkdown(pdf, signal) {
+  const script = String.raw`
+    ObjC.import('PDFKit');
+    const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    const document = $.PDFDocument.alloc.initWithData(data);
+    if (document.isNil()) throw new Error('Invalid PDF');
+    if (document.isLocked) throw new Error('PDF is password protected');
+
+    const sections = [];
+    for (let index = 0; index < document.pageCount; index++) {
+      const text = (ObjC.unwrap(document.pageAtIndex(index).string) || '').trim();
+      if (text) sections.push('## Page ' + (index + 1) + '\n\n' + text);
+    }
+    sections.join('\n\n');
+  `;
+  const markdown = await new Promise((resolve, reject) => {
+    const child = execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script],
+      {signal, timeout: 30000, maxBuffer: 8 * 1024 * 1024}, (error, stdout, stderr) => {
+        if (error) reject(new Error(stderr.trim() || 'Could not extract PDF text'));
+        else resolve(stdout.trim());
+      });
+    child.stdin.on('error', error => {
+      if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') reject(error);
+    });
+    child.stdin.end(pdf);
+  });
+  if (!markdown) throw new Error('PDF has no extractable text');
+  return markdown;
 }
 
 function htmlToMarkdown(html, articleURL) {
@@ -312,12 +350,12 @@ fetchURL.llm = {
   description: 'Fetches a specific page. ' + (wikipediaArchive
     ? 'Use this tool to open URLs returned by wikipedia_search and follow relevant links. '
     : 'Use Wikipedia to find relevant articles and follow links from them. ') +
-    'Web search engine results are blocked. In Markdown mode, large responses include a preview and a local file with the full output.',
+    'Web search engine results are blocked. Markdown mode converts HTML and extracts text from PDFs. Large responses include a preview and a local file with the full output.',
   parameters: {
     type: "object",
     properties: {
       url: { type: "string", description: "URL to fetch" },
-      asMarkdown: { type: "string", description: "converts HTML to markdown; should be set to true unless the content is needed as-is"},
+      asMarkdown: { type: "string", description: "Converts HTML or PDF text to Markdown. Set to true unless the original content is needed."},
     },
     required: ["url"]
   }
