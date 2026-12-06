@@ -48,3 +48,16 @@ Set `MACCHA_DEFAULT_MODEL` when starting Maccha to change the default. For examp
 Adding `/model:<model-name>` to the end of a chat message overrides the default.
 If the model name starts with `gpt`, then OpenAI is used as the backend, with the model name specifying the actual model.
 Otherwise, model name is interpreted as `host:port` specifying where a local LLM server is being run.
+
+Offline Wikipedia
+---
+
+Set `MACCHA_WIKIPEDIA_ZIM` at startup to enable `wikipedia_search` and `wikipedia_read`:
+
+```sh
+MACCHA_WIKIPEDIA_ZIM=r7:tmp/wikipedia_ja_all_nopic_2026-06.zim node maccha.js
+```
+
+With `host:path`, Maccha runs `kiwix-search` and `zimdump` over SSH using noninteractive authentication. With a path such as `/path/to/wikipedia.zim`, Maccha runs both programs locally. Install the programs on the machine that holds the archive.
+
+The search tool suggests article titles. The read tool returns Markdown and gives the model a local file path for articles that exceed the 4 KiB preview.

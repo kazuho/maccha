@@ -10,9 +10,10 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const tls = require('tls');
 const TurndownService = require('turndown');
+const { promisify } = require('util');
 const { v4: uuidv4 } = require('uuid');
 
 const HOME_DIRECTORY = os.homedir();
@@ -20,6 +21,7 @@ const KEY_FILE = path.join(HOME_DIRECTORY, '.maccha.privatekey.pem');
 const CERTIFICATE_FILE = path.join(HOME_DIRECTORY, '.maccha.certificate.pem');
 const PORT = 11434;
 const MACCHA_ROOT = __dirname;
+const wikipediaArchive = parseWikipediaArchive(process.env.MACCHA_WIKIPEDIA_ZIM);
 
 // add maccha/bin to PATH (if it is not already in PATH)
 const path_env = process.env.PATH.split(':');
@@ -177,18 +179,29 @@ async function fetchURL(input) {
   let body = await resp.text();
 
   if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
-    const turndown = new TurndownService({
-      headingStyle: "atx",
-      codeBlockStyle: "fenced",
-      emDelimiter: "*",
-    });
-    turndown.remove(['script', 'style', 'nav', '.ad-banner']);
-    body = turndown.turndown(body);
+    body = htmlToMarkdown(body);
   }
 
   const result = {status: resp.status, "content-type": contentType, body};
-  if (!input.asMarkdown) return result;
+  return input.asMarkdown ? previewBody(result) : result;
+}
 
+function htmlToMarkdown(html) {
+  const turndown = new TurndownService({
+    headingStyle: "atx",
+    codeBlockStyle: "fenced",
+    emDelimiter: "*",
+  });
+  turndown.remove(['script', 'style', 'nav', '.ad-banner']);
+  return turndown.turndown(html);
+}
+
+function shellQuote(arg) {
+  return "'" + arg.replace(/'/g, "'\\''") + "'";
+}
+
+async function previewBody(result) {
+  const {body} = result;
   const previewLimit = 4096;
   const bodyBytes = Buffer.byteLength(body, 'utf8');
   if (bodyBytes <= previewLimit) return result;
@@ -199,7 +212,7 @@ async function fetchURL(input) {
   // Buffer.write stops before a character that would cross the byte limit.
   const preview = Buffer.alloc(previewLimit);
   const previewBytes = preview.write(body, 'utf8');
-  const quotedPath = "'" + fullBodyPath.replace(/'/g, "'\\''") + "'";
+  const quotedPath = shellQuote(fullBodyPath);
   return {
     ...result,
     body: preview.toString('utf8', 0, previewBytes),
@@ -224,6 +237,93 @@ fetchURL.llm = {
   }
 };
 
+function parseWikipediaArchive(value) {
+  if (!value) return null;
+  const separator = value.indexOf(':');
+  if (separator === -1) return {filename: value};
+  const host = value.slice(0, separator);
+  const filename = value.slice(separator + 1);
+  if (!host || !filename) {
+    throw new Error('MACCHA_WIKIPEDIA_ZIM requires both a host and an archive path in SSH mode');
+  }
+  return {host, filename};
+}
+
+const execFileAsync = promisify(execFile);
+
+async function runWikipediaCommand(command, args) {
+  const {host} = wikipediaArchive;
+  const options = {timeout: 15000, maxBuffer: 8 * 1024 * 1024};
+  const {stdout} = host
+    ? await execFileAsync('ssh', ['-n', '-o', 'BatchMode=yes', '--', host, [command, ...args].map(shellQuote).join(' ')], options)
+    : await execFileAsync(command, args, options);
+  return stdout;
+}
+
+function wikipediaCommandError(error) {
+  return {error: (error.stderr?.trim() || error.message).slice(0, 512)};
+}
+
+async function wikipedia_search(input) {
+  if (typeof input?.query !== 'string' || !input.query.trim() || input.query.includes('\0')) {
+    return {error: 'Provide a nonempty Wikipedia title query'};
+  }
+  try {
+    const titles = await runWikipediaCommand('kiwix-search', ['-s', '--', wikipediaArchive.filename, input.query.trim()]);
+    return {
+      results: titles.split('\n').map(title => title.trim()).filter(Boolean).slice(0, 10)
+        .map(title => ({title, article_id: title.replaceAll(' ', '_')})),
+    };
+  } catch (error) {
+    return wikipediaCommandError(error);
+  }
+}
+
+wikipedia_search.llm = {
+  description: 'For factual questions, you must search Wikipedia using this function before answering. Use Wikipedia as your primary source of truth. Pass the relevant results’ article_id values to wikipedia_read and use the articles to ground your answer.',
+  parameters: {
+    type: 'object',
+    properties: {query: {type: 'string', description: 'Article title or part of a title, in the language of the archive'}},
+    required: ['query'],
+  },
+};
+
+async function wikipedia_read(input) {
+  if (typeof input?.article_id !== 'string' || !input.article_id.trim() || input.article_id.includes('\0')) {
+    return {error: 'Provide a Wikipedia article ID from wikipedia_search'};
+  }
+  const archiveArgs = ['--', wikipediaArchive.filename];
+  let selector = `--url=${input.article_id.trim().replaceAll(' ', '_')}`;
+  try {
+    for (let depth = 0; depth < 10; depth++) {
+      const entry = await runWikipediaCommand('zimdump', ['list', '--details', selector, ...archiveArgs]);
+      const redirect = entry.match(/^\* redirect index:\s*(\d+)$/m);
+      if (redirect) {
+        selector = `--idx=${redirect[1]}`;
+        continue;
+      }
+      if (!/^\* mime-type:[ \t]*text\/html(?:;[^\r\n]*)?$/m.test(entry)) {
+        return {error: 'The Wikipedia entry is not an HTML article'};
+      }
+      const html = await runWikipediaCommand('zimdump', ['show', selector, ...archiveArgs]);
+      const title = entry.match(/^\* title:[ \t]*(.+)$/m)?.[1] || input.article_id;
+      return await previewBody({title, 'content-type': 'text/markdown', body: htmlToMarkdown(html)});
+    }
+    return {error: 'The Wikipedia article exceeded the redirect limit'};
+  } catch (error) {
+    return wikipediaCommandError(error);
+  }
+}
+
+wikipedia_read.llm = {
+  description: 'Read an article from the configured Wikipedia archive as Markdown. Long articles include a preview and a local file with the full Markdown.',
+  parameters: {
+    type: 'object',
+    properties: {article_id: {type: 'string', description: 'Article ID returned by wikipedia_search'}},
+    required: ['article_id'],
+  },
+};
+
 function save_file(input) {
   /* saves input.content to input.path */
   return runCommand({cmd: `cat > ${input.path}`, stdin: input.content});
@@ -243,11 +343,13 @@ save_file.llm = {
 
 const functions = Object.fromEntries(
   [
+    ...(wikipediaArchive ? [wikipedia_search] : []),
     get_current_time,
     runPython3,
     fetchURL,
     runCommand,
     save_file,
+    ...(wikipediaArchive ? [wikipedia_read] : []),
   ].map(def => [def.name, def]));
 
 const app = express();
