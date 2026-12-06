@@ -8,13 +8,14 @@ const express = require('express');
 const forge = require('node-forge');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const tls = require('tls');
 const TurndownService = require('turndown');
 const { v4: uuidv4 } = require('uuid');
 
-const HOME_DIRECTORY = require('os').homedir();
+const HOME_DIRECTORY = os.homedir();
 const KEY_FILE = path.join(HOME_DIRECTORY, '.maccha.privatekey.pem');
 const CERTIFICATE_FILE = path.join(HOME_DIRECTORY, '.maccha.certificate.pem');
 const PORT = 11434;
@@ -172,24 +173,47 @@ runPython3.llm = {
 
 async function fetchURL(input) {
   const resp = await fetch(input.url, { method: "GET" });
-  let contentType = resp.headers.get("content-type");
+  const contentType = resp.headers.get("content-type");
   let body = await resp.text();
 
-  if (contentType.match(/^text\/html($|;)/) && input.asMarkdown) {
+  if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
     const turndown = new TurndownService({
       headingStyle: "atx",
       codeBlockStyle: "fenced",
       emDelimiter: "*",
     });
-    turndown.remove(['script', 'style', 'nav', '.ad-banner'])
-    contentType = "text/markdown";
+    turndown.remove(['script', 'style', 'nav', '.ad-banner']);
     body = turndown.turndown(body);
   }
-  return {"status": resp.status, "content-type": resp.headers.get("content-type"), "body": body};
+
+  const result = {status: resp.status, "content-type": contentType, body};
+  if (!input.asMarkdown) return result;
+
+  const previewLimit = 4096;
+  const bodyBytes = Buffer.byteLength(body, 'utf8');
+  if (bodyBytes <= previewLimit) return result;
+
+  const fullBodyPath = path.join(os.tmpdir(), `maccha-fetch-${uuidv4()}.txt`);
+  await fs.promises.writeFile(fullBodyPath, body, {encoding: 'utf8', flag: 'wx', mode: 0o600});
+
+  // Buffer.write stops before a character that would cross the byte limit.
+  const preview = Buffer.alloc(previewLimit);
+  const previewBytes = preview.write(body, 'utf8');
+  const quotedPath = "'" + fullBodyPath.replace(/'/g, "'\\''") + "'";
+  return {
+    ...result,
+    body: preview.toString('utf8', 0, previewBytes),
+    full_body_path: fullBodyPath,
+    note: [
+      `Showing the first ${previewBytes} of ${bodyBytes} UTF-8 bytes. See full_body_path for the complete output.`,
+      `Use runCommand with tail -c +${previewBytes + 1} ${quotedPath} | head -c ${previewLimit} to read the next portion,`,
+      `or grep -n -m 20 -F -- 'search term' ${quotedPath} | head -c ${previewLimit} to find relevant lines.`,
+    ].join(' '),
+  };
 }
 
 fetchURL.llm = {
-  description: "Fetches given URL. Use this tool for scraping",
+  description: "Fetches the given URL. In Markdown mode, large responses include a preview and a local file with the full output.",
   parameters: {
     type: "object",
     properties: {
