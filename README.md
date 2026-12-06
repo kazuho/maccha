@@ -22,7 +22,7 @@ Setup
 
 1. Git clone this repository, e.g., to `~/projects`.
 2. To create the working directory for maccha, run `mkdir ~/maccha`.
-3. Run maccha.js, with OPENAI_APY_KEY set (e.g., `OPENAI_API_KEY=... node ~/projects/maccha/maccha.js`).
+3. Run maccha.js. For OpenAI, set `OPENAI_API_KEY` (e.g., `OPENAI_API_KEY=... node ~/projects/maccha/maccha.js`).
 4. Open [http://127.0.0.1:11434](http://127.0.0.1:11434).
 5. Try asking things like "What time is it in Tokyo?", "take a screenshot of the active window!"
 
@@ -43,6 +43,8 @@ Switching between the Models
 
 By default, maccha connects to OpenAI API, specifying `gpt-4.1-mini` as the model to be used.
 
-This behavior can be changed by adding `/model:<model-name>` to the end of the chat message.
+Set `MACCHA_DEFAULT_MODEL` when starting Maccha to change the default. For example, run `MACCHA_DEFAULT_MODEL=127.0.0.1:8080 node maccha.js` to use a local server.
+
+Adding `/model:<model-name>` to the end of a chat message overrides the default.
 If the model name starts with `gpt`, then OpenAI is used as the backend, with the model name specifying the actual model.
 Otherwise, model name is interpreted as `host:port` specifying where a local LLM server is being run.

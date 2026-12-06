@@ -250,7 +250,9 @@ function expandClientMessages(body) {
 async function callLLMJson(body) {
   let messages = body.messages || [];
   const prefixes = [];
+  const toolCalls = [];
   let finalContent = '';
+  let timings;
   const headers = {'Content-Type': 'application/json'};
   let endpoint;
 
@@ -259,7 +261,7 @@ async function callLLMJson(body) {
     if (acc || m.role !== 'user') return acc;
     var match = m.content.match(/\/model:([a-z0-9-\.:]+)\s*$/);
     return match ? match[1] : null;
-  }, null) || 'gpt-4.1-mini';
+  }, null) || process.env.MACCHA_DEFAULT_MODEL || 'gpt-4.1-mini';
   console.log(`Model message: ${model}`);
 
   // remove routing insns
@@ -313,6 +315,7 @@ async function callLLMJson(body) {
       calls = [{ function: c1.message.function_call }];
     } else {
       finalContent = c1.message.content;
+      timings = r1.data.timings;
       break;
     }
 
@@ -324,6 +327,7 @@ async function callLLMJson(body) {
       console.log(`Calling function ${fn} with args:`, args);
       const resObj = await functions[fn](args);
       console.log(`Function ${fn} result:`, resObj);
+      toolCalls.push({name: fn, arguments: args});
 
       const content = JSON.stringify(resObj);
       results.push(c1.finish_reason === 'tool_calls'
@@ -342,7 +346,11 @@ async function callLLMJson(body) {
     continue;
   }
 
-  return [...prefixes, finalContent];
+  const metadata = {
+    ...(timings && {timings}),
+    ...(toolCalls.length && {maccha_tool_calls: toolCalls}),
+  };
+  return {prefixes, finalContent, metadata};
 }
 
 app.use((req, res, next) => {
@@ -381,35 +389,35 @@ app.post('/v1/chat/completions', async (req, res) => {
     expandClientMessages(req.body);
 
     const isStream = req.body.stream === true;
-    const history = await callLLMJson(req.body);
+    const {prefixes, finalContent, metadata} = await callLLMJson(req.body);
 
-    console.log('Prepared history for client:', history);
+    console.log('Prepared history for client:', [...prefixes, finalContent]);
     if (isStream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders();
 
-      const emitChunk = (delta) => {
-        const chunk = { choices: [{ delta: delta, index: 0, finish_reason: null }]};
+      const emitChunk = (delta, metadata) => {
+        const chunk = { choices: [{ delta: delta, index: 0, finish_reason: null }], ...metadata };
         res.write(`data: ${JSON.stringify(chunk)}
 
 `);
       };
 
       emitChunk({role: "assistant"});
-      for (const msg of history) {
+      for (const msg of prefixes) {
         emitChunk({content: msg});
       }
+      emitChunk({content: finalContent}, metadata);
       res.write(`data: [DONE]
 
 `);
       console.log('Stream completed');
       res.end();
     } else {
-      const final = history[history.length - 1];
-      console.log('Sending non-stream response:', final);
-      res.json({ choices: [{ message: final, finish_reason: 'stop' }] });
+      console.log('Sending non-stream response:', finalContent);
+      res.json({ choices: [{ message: finalContent, finish_reason: 'stop' }], ...metadata });
     }
   } catch (err) {
     console.error('Error in /v1/chat/completions:', err);
