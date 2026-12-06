@@ -76,14 +76,6 @@ if (!fs.existsSync(KEY_FILE) || !fs.existsSync(CERTIFICATE_FILE)) {
 const messageStore = new Map();
 
 // Function definitions
-function get_current_time() {
-  return { utc: new Date().toISOString() };
-}
-get_current_time.llm = {
-  description: 'returns current time in UTC (+0000)',
-  parameters: { type: 'object', properties: {}, required: [] },
-};
-
 async function runCommand(input, signal) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -240,9 +232,11 @@ async function fetchURL(input, signal) {
       return await previewBody({status: resp.status, 'content-type': 'text/markdown', body});
     }
 
-    let body = await resp.text();
+    const isHTML = /^text\/html(?:;|$)/i.test(contentType);
+    const bytes = Buffer.from(await resp.arrayBuffer());
+    let body = decodeResponseText(bytes, contentType, isHTML);
 
-    if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
+    if (input.asMarkdown && isHTML) {
       body = htmlToMarkdown(body);
     }
 
@@ -251,6 +245,47 @@ async function fetchURL(input, signal) {
   } catch (error) {
     return {error: error.cause?.message ?? error.message, code: error.cause?.code ?? error.code};
   }
+}
+
+function charsetParameter(value) {
+  const match = value?.match(/(?:^|;)\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]+))/i);
+  return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+function decoderForCharset(charset) {
+  if (!charset) return undefined;
+  try {
+    return new TextDecoder(charset);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return undefined;
+  }
+}
+
+function decodeResponseText(bytes, contentType, isHTML) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder().decode(bytes);
+
+  const headerDecoder = decoderForCharset(charsetParameter(contentType));
+  if (headerDecoder) return headerDecoder.decode(bytes);
+
+  if (isHTML) {
+    // Read the ASCII-compatible meta declarations before decoding the document.
+    const prefix = bytes.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    for (const [tag] of prefix.matchAll(/<meta\s+(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)) {
+      const attrs = new Map();
+      for (const [, name, doubleQuoted, singleQuoted, unquoted] of tag.slice(5, -1)
+        .matchAll(/([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+        attrs.set(name.toLowerCase(), doubleQuoted ?? singleQuoted ?? unquoted);
+      }
+      const charset = attrs.get('charset') || (attrs.get('http-equiv')?.toLowerCase() === 'content-type'
+        ? charsetParameter(attrs.get('content')) : undefined);
+      const decoder = decoderForCharset(charset);
+      if (decoder) return decoder.decode(bytes);
+    }
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 async function pdfToMarkdown(pdf, signal) {
@@ -415,7 +450,7 @@ async function wikipedia_search(input, signal) {
 }
 
 wikipedia_search.llm = {
-  description: 'For factual questions, you must search Wikipedia using this function before answering. Use Wikipedia as your primary source of truth. Open relevant result URLs with fetchURL and use the articles to ground your answer.',
+  description: 'Search Wikipedia article titles and return matching titles and URLs.',
   parameters: {
     type: 'object',
     properties: {query: {type: 'string', description: 'Article title or part of a title, in the language of the archive'}},
@@ -476,7 +511,6 @@ save_file.llm = {
 const functions = Object.fromEntries(
   [
     ...(wikipediaArchive ? [wikipedia_search] : []),
-    get_current_time,
     runPython3,
     fetchURL,
     runCommand,
@@ -523,6 +557,20 @@ async function callLLMJson(body, signal, onToolProgress) {
 
   // remove routing insns
   messages = messages.map(m => ({ ...m, content: m.content.replace(/\s*\/(qwen|gpt)\s*$/, "") }));
+
+  const systemInstructions = [
+    `The current date and time is ${new Date().toString()}.`,
+    'Cite the sources you use for factual answers, with links to those sources.',
+  ];
+  if (wikipediaArchive) {
+    systemInstructions.push('For factual questions, use Wikipedia as your primary source. Before answering, search with wikipedia_search and open the relevant article URLs with fetchURL.');
+  }
+  // Keep one leading system message for backends that require a single system turn.
+  let firstNonSystem = 0;
+  while (messages[firstNonSystem]?.role === 'system') {
+    systemInstructions.push(messages[firstNonSystem++].content);
+  }
+  messages = [{role: 'system', content: systemInstructions.join('\n\n')}, ...messages.slice(firstNonSystem)];
 
   while (true) {
     signal?.throwIfAborted();
