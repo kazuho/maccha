@@ -84,7 +84,8 @@ get_current_time.llm = {
   parameters: { type: 'object', properties: {}, required: [] },
 };
 
-async function runCommand(input) {
+async function runCommand(input, signal) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const proc = spawn('sandbox-exec',
       [
@@ -100,7 +101,16 @@ async function runCommand(input) {
         'bash',
         '-c',
         input.cmd,
-      ]);
+      ], {detached: Boolean(signal)});
+    const abort = () => {
+      if (!proc.pid) return;
+      try {
+        process.kill(-proc.pid, 'SIGTERM');
+      } catch (error) {
+        if (error.code !== 'ESRCH') console.error('Error stopping command:', error);
+      }
+    };
+    signal?.addEventListener('abort', abort, {once: true});
     let output = '';
     proc.stdout.on('data', (chunk) => {
       output += chunk.toString();
@@ -111,7 +121,11 @@ async function runCommand(input) {
     proc.on('error', (err) => {
       reject(err);
     });
-    proc.on('close', (code) => {
+    proc.stdin.on('error', (err) => {
+      if (err.code !== 'EPIPE') reject(err);
+    });
+    proc.on('close', () => {
+      signal?.removeEventListener('abort', abort);
       resolve(output);
     });
     if (input.stdin != null)
@@ -159,8 +173,8 @@ runBc.llm = {
   }
 };
 
-async function runPython3(input) {
-  return runCommand({cmd: 'python3 /dev/stdin', stdin: input.script});
+async function runPython3(input, signal) {
+  return runCommand({cmd: 'python3 /dev/stdin', stdin: input.script}, signal);
 }
 runPython3.llm = {
   description: 'Runs given python3 script. Outputs to stdout and stderr are returned. This function is a wrapper of `runCommand`, and therefore shares the same access privileges.',
@@ -188,18 +202,24 @@ function isWebSearchURL(url) {
     hostname.test(host) && pathname.test(route) && url.searchParams.has(query));
 }
 
-async function fetchURL(input) {
+async function fetchURL(input, signal) {
   try {
     let url = new URL(input.url);
     let resp;
     for (let redirects = 0; ; redirects++) {
       if (isWebSearchURL(url)) {
         return {error: wikipediaArchive
-          ? 'Web search engine results are blocked. Use wikipedia_search to find relevant articles, then read them with wikipedia_read. Use fetchURL to follow relevant links from those articles.'
+          ? 'Web search engine results are blocked. Use wikipedia_search to find relevant articles, then use fetchURL to open their URLs and follow relevant links.'
           : 'Web search engine results are blocked. Search Wikipedia for relevant articles, then use fetchURL to read those articles and follow relevant links.'};
       }
 
-      resp = await fetch(url, {method: 'GET', redirect: 'manual'});
+      if (wikipediaArchive && !url.port && url.pathname.startsWith('/wiki/') &&
+          (url.protocol === 'https:' || url.protocol === 'http:') &&
+          url.hostname.replace(/\.m\.wikipedia\.org$/, '.wikipedia.org') === wikipediaArchive.hostname) {
+        return await readWikipediaArticle(url, input.asMarkdown ?? true, signal);
+      }
+
+      resp = await fetch(url, {method: 'GET', redirect: 'manual', signal});
       const location = resp.headers.get('location');
       if (![301, 302, 303, 307, 308].includes(resp.status) || location === null) break;
 
@@ -225,13 +245,37 @@ async function fetchURL(input) {
   }
 }
 
-function htmlToMarkdown(html) {
+function htmlToMarkdown(html, articleURL) {
   const turndown = new TurndownService({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
     emDelimiter: "*",
   });
   turndown.remove(['script', 'style', 'nav', '.ad-banner']);
+  if (articleURL) {
+    // Archived relative links use ZIM entry paths, with no /wiki prefix.
+    const archiveURL = new URL(articleURL);
+    archiveURL.pathname = articleURL.pathname.slice('/wiki'.length);
+    turndown.addRule('wikipediaLinks', {
+      filter(node) {
+        const href = node.nodeName === 'A' && node.getAttribute('href')?.trim();
+        return Boolean(href && !/^(?:#|[a-z][a-z0-9+.-]*:)/i.test(href));
+      },
+      replacement(content, node) {
+        const href = node.getAttribute('href').trim();
+        let link;
+        try {
+          link = new URL(href, archiveURL);
+        } catch {
+          return content;
+        }
+        if (!href.startsWith('//') && !/^\/(?:wiki|w)\//.test(href)) {
+          link.pathname = `/wiki${link.pathname}`;
+        }
+        return `[${content}](<${link.href}>)`;
+      },
+    });
+  }
   return turndown.turndown(html);
 }
 
@@ -265,7 +309,10 @@ async function previewBody(result) {
 }
 
 fetchURL.llm = {
-  description: "Fetches a specific page. Web search engine results are blocked. Search Wikipedia for relevant articles and use this tool to follow links from them. In Markdown mode, large responses include a preview and a local file with the full output.",
+  description: 'Fetches a specific page. ' + (wikipediaArchive
+    ? 'Use this tool to open URLs returned by wikipedia_search and follow relevant links. '
+    : 'Use Wikipedia to find relevant articles and follow links from them. ') +
+    'Web search engine results are blocked. In Markdown mode, large responses include a preview and a local file with the full output.',
   parameters: {
     type: "object",
     properties: {
@@ -279,20 +326,29 @@ fetchURL.llm = {
 function parseWikipediaArchive(value) {
   if (!value) return null;
   const separator = value.indexOf(':');
-  if (separator === -1) return {filename: value};
-  const host = value.slice(0, separator);
-  const filename = value.slice(separator + 1);
-  if (!host || !filename) {
+  const host = separator === -1 ? undefined : value.slice(0, separator);
+  const filename = separator === -1 ? value : value.slice(separator + 1);
+  if (separator !== -1 && (!host || !filename)) {
     throw new Error('MACCHA_WIKIPEDIA_ZIM requires both a host and an archive path in SSH mode');
   }
-  return {host, filename};
+  const edition = (process.env.MACCHA_WIKIPEDIA_LANG ||
+    path.basename(filename).match(/^wikipedia_([a-z0-9-]+)(?:_|\.zim$)/i)?.[1] || 'ja').toLowerCase();
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(edition)) {
+    throw new Error('MACCHA_WIKIPEDIA_LANG must be a Wikipedia language code');
+  }
+  return {host, filename, hostname: `${edition}.wikipedia.org`};
+}
+
+function wikipediaArticleURL(title) {
+  const articlePath = title.replaceAll(' ', '_').split('/').map(encodeURIComponent).join('/');
+  return `https://${wikipediaArchive.hostname}/wiki/${articlePath}`;
 }
 
 const execFileAsync = promisify(execFile);
 
-async function runWikipediaCommand(command, args) {
+async function runWikipediaCommand(command, args, signal) {
   const {host} = wikipediaArchive;
-  const options = {timeout: 15000, maxBuffer: 8 * 1024 * 1024};
+  const options = {timeout: 15000, maxBuffer: 8 * 1024 * 1024, signal};
   const {stdout} = host
     ? await execFileAsync('ssh', ['-n', '-o', 'BatchMode=yes', '--', host, [command, ...args].map(shellQuote).join(' ')], options)
     : await execFileAsync(command, args, options);
@@ -303,15 +359,17 @@ function wikipediaCommandError(error) {
   return {error: (error.stderr?.trim() || error.message).slice(0, 512)};
 }
 
-async function wikipedia_search(input) {
+async function wikipedia_search(input, signal) {
   if (typeof input?.query !== 'string' || !input.query.trim() || input.query.includes('\0')) {
     return {error: 'Provide a nonempty Wikipedia title query'};
   }
   try {
-    const titles = await runWikipediaCommand('kiwix-search', ['-s', '--', wikipediaArchive.filename, input.query.trim()]);
+    const output = await runWikipediaCommand('kiwix-search', ['-s', '--', wikipediaArchive.filename, input.query.trim()], signal);
+    // libzim can print its stemming diagnostic to stdout alongside titles.
+    const titles = output.split('\n').map(line => line.trim())
+      .filter(line => line && !/^No stemming for language '[^']+'$/.test(line));
     return {
-      results: titles.split('\n').map(title => title.trim()).filter(Boolean).slice(0, 10)
-        .map(title => ({title, article_id: title.replaceAll(' ', '_')})),
+      results: titles.slice(0, 10).map(title => ({title, url: wikipediaArticleURL(title)})),
     };
   } catch (error) {
     return wikipediaCommandError(error);
@@ -319,7 +377,7 @@ async function wikipedia_search(input) {
 }
 
 wikipedia_search.llm = {
-  description: 'For factual questions, you must search Wikipedia using this function before answering. Use Wikipedia as your primary source of truth. Pass the relevant results’ article_id values to wikipedia_read and use the articles to ground your answer.',
+  description: 'For factual questions, you must search Wikipedia using this function before answering. Use Wikipedia as your primary source of truth. Open relevant result URLs with fetchURL and use the articles to ground your answer.',
   parameters: {
     type: 'object',
     properties: {query: {type: 'string', description: 'Article title or part of a title, in the language of the archive'}},
@@ -327,26 +385,32 @@ wikipedia_search.llm = {
   },
 };
 
-async function wikipedia_read(input) {
-  if (typeof input?.article_id !== 'string' || !input.article_id.trim() || input.article_id.includes('\0')) {
-    return {error: 'Provide a Wikipedia article ID from wikipedia_search'};
+async function readWikipediaArticle(url, asMarkdown, signal) {
+  const articlePath = decodeURIComponent(url.pathname.slice('/wiki/'.length)).replaceAll(' ', '_');
+  if (!articlePath || articlePath.includes('\0')) {
+    return {error: 'Provide a URL for a Wikipedia article'};
   }
   const archiveArgs = ['--', wikipediaArchive.filename];
-  let selector = `--url=${input.article_id.trim().replaceAll(' ', '_')}`;
+  let selector = `--url=${articlePath}`;
   try {
     for (let depth = 0; depth < 10; depth++) {
-      const entry = await runWikipediaCommand('zimdump', ['list', '--details', selector, ...archiveArgs]);
+      const entry = await runWikipediaCommand('zimdump', ['list', '--details', selector, ...archiveArgs], signal);
       const redirect = entry.match(/^\* redirect index:\s*(\d+)$/m);
       if (redirect) {
         selector = `--idx=${redirect[1]}`;
         continue;
       }
-      if (!/^\* mime-type:[ \t]*text\/html(?:;[^\r\n]*)?$/m.test(entry)) {
+      const contentType = entry.match(/^\* mime-type:[ \t]*(text\/html(?:;[^\r\n]*)?)$/mi)?.[1];
+      if (!contentType) {
         return {error: 'The Wikipedia entry is not an HTML article'};
       }
-      const html = await runWikipediaCommand('zimdump', ['show', selector, ...archiveArgs]);
-      const title = entry.match(/^\* title:[ \t]*(.+)$/m)?.[1] || input.article_id;
-      return await previewBody({title, 'content-type': 'text/markdown', body: htmlToMarkdown(html)});
+      const html = await runWikipediaCommand('zimdump', ['show', selector, ...archiveArgs], signal);
+      const title = entry.match(/^\* title:[ \t]*(.+)$/m)?.[1] || articlePath;
+      const canonicalURL = new URL(wikipediaArticleURL(entry.match(/^path: (.+)$/m)?.[1] || articlePath));
+      const result = {status: 200, title, url: canonicalURL.href, 'content-type': contentType, body: html};
+      return asMarkdown
+        ? await previewBody({...result, 'content-type': 'text/markdown', body: htmlToMarkdown(html, canonicalURL)})
+        : result;
     }
     return {error: 'The Wikipedia article exceeded the redirect limit'};
   } catch (error) {
@@ -354,18 +418,9 @@ async function wikipedia_read(input) {
   }
 }
 
-wikipedia_read.llm = {
-  description: 'Read an article from the configured Wikipedia archive as Markdown. Long articles include a preview and a local file with the full Markdown.',
-  parameters: {
-    type: 'object',
-    properties: {article_id: {type: 'string', description: 'Article ID returned by wikipedia_search'}},
-    required: ['article_id'],
-  },
-};
-
-function save_file(input) {
+function save_file(input, signal) {
   /* saves input.content to input.path */
-  return runCommand({cmd: `cat > ${input.path}`, stdin: input.content});
+  return runCommand({cmd: `cat > ${input.path}`, stdin: input.content}, signal);
 }
 
 save_file.llm = {
@@ -388,7 +443,6 @@ const functions = Object.fromEntries(
     fetchURL,
     runCommand,
     save_file,
-    ...(wikipediaArchive ? [wikipedia_read] : []),
   ].map(def => [def.name, def]));
 
 const app = express();
@@ -412,7 +466,7 @@ function expandClientMessages(body) {
   });
 }
 
-async function callLLMJson(body) {
+async function callLLMJson(body, signal, onToolProgress) {
   let messages = body.messages || [];
   const prefixes = [];
   const toolCalls = [];
@@ -433,6 +487,7 @@ async function callLLMJson(body) {
   messages = messages.map(m => ({ ...m, content: m.content.replace(/\s*\/(qwen|gpt)\s*$/, "") }));
 
   while (true) {
+    signal?.throwIfAborted();
     let upstream;
     if (model.match(/^gpt/i)) {
       if (process.env.OPENAI_API_KEY == null) {
@@ -469,7 +524,7 @@ async function callLLMJson(body) {
     }
     console.log(`Sending to ${endpoint}:`, JSON.stringify(upstream, null, 2));
 
-    const r1 = await axios.post(endpoint, upstream, {headers});
+    const r1 = await axios.post(endpoint, upstream, {headers, signal});
     console.log('Model response:', JSON.stringify(r1.data, null, 2));
     const c1 = r1.data.choices[0];
 
@@ -486,11 +541,14 @@ async function callLLMJson(body) {
 
     const results = [];
     for (const call of calls) {
+      signal?.throwIfAborted();
       const fn = call.function.name;
       const args = JSON.parse(call.function.arguments || '{}');
 
       console.log(`Calling function ${fn} with args:`, args);
-      const resObj = await functions[fn](args);
+      onToolProgress?.(formatToolProgress(fn, args));
+      const resObj = await functions[fn](args, signal);
+      signal?.throwIfAborted();
       console.log(`Function ${fn} result:`, resObj);
       toolCalls.push({name: fn, arguments: args});
 
@@ -516,6 +574,20 @@ async function callLLMJson(body) {
     ...(toolCalls.length && {maccha_tool_calls: toolCalls}),
   };
   return {prefixes, finalContent, metadata};
+}
+
+function formatToolProgress(name, args) {
+  const argument = {
+    runCommand: 'cmd',
+    runPython3: 'script',
+    fetchURL: 'url',
+    save_file: 'path',
+    wikipedia_search: 'query',
+  }[name];
+  const detail = args?.[argument];
+  const text = typeof detail === 'string' ? `${name} ${detail}` : name;
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line.length > 500 ? `${line.slice(0, 499)}…` : line;
 }
 
 app.use((req, res, next) => {
@@ -549,28 +621,40 @@ app.use((req, res, next) => {
   });
 
 app.post('/v1/chat/completions', async (req, res) => {
+  const controller = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  const emitChunk = (delta, metadata) => {
+    const chunk = {choices: [{delta, index: 0, finish_reason: null}], ...metadata};
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  };
+
   try {
     // Expand IDs
     expandClientMessages(req.body);
 
-    const isStream = req.body.stream === true;
-    const {prefixes, finalContent, metadata} = await callLLMJson(req.body);
+    const {maccha_tool_progress: showProgress, ...body} = req.body;
+    const isStream = body.stream === true;
 
-    console.log('Prepared history for client:', [...prefixes, finalContent]);
     if (isStream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders();
 
-      const emitChunk = (delta, metadata) => {
-        const chunk = { choices: [{ delta: delta, index: 0, finish_reason: null }], ...metadata };
-        res.write(`data: ${JSON.stringify(chunk)}
-
-`);
-      };
-
       emitChunk({role: "assistant"});
+    }
+
+    const onToolProgress = isStream && showProgress === true
+      ? line => emitChunk({}, {maccha_tool_progress: line})
+      : undefined;
+    const {prefixes, finalContent, metadata} = await callLLMJson(body, controller.signal, onToolProgress);
+    controller.signal.throwIfAborted();
+
+    console.log('Prepared history for client:', [...prefixes, finalContent]);
+    if (isStream) {
       for (const msg of prefixes) {
         emitChunk({content: msg});
       }
@@ -585,13 +669,10 @@ app.post('/v1/chat/completions', async (req, res) => {
       res.json({ choices: [{ message: finalContent, finish_reason: 'stop' }], ...metadata });
     }
   } catch (err) {
+    if (controller.signal.aborted || res.destroyed) return;
     console.error('Error in /v1/chat/completions:', err);
-    if (req.body.stream) {
-      res.write(`event:error
-data:${JSON.stringify({ error: err.toString() })}
-
-`);
-      res.end();
+    if (res.headersSent) {
+      res.end(`data: ${JSON.stringify({error: {message: err.toString()}})}\n\n`);
     } else {
       res.status(500).json({ error: err.toString() });
     }

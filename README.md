@@ -52,7 +52,7 @@ Otherwise, model name is interpreted as `host:port` specifying where a local LLM
 Offline Wikipedia
 ---
 
-Set `MACCHA_WIKIPEDIA_ZIM` at startup to enable `wikipedia_search` and `wikipedia_read`:
+Set `MACCHA_WIKIPEDIA_ZIM` at startup to enable offline Wikipedia search and article fetching.
 
 ```sh
 MACCHA_WIKIPEDIA_ZIM=r7:tmp/wikipedia_ja_all_nopic_2026-06.zim node maccha.js
@@ -60,4 +60,6 @@ MACCHA_WIKIPEDIA_ZIM=r7:tmp/wikipedia_ja_all_nopic_2026-06.zim node maccha.js
 
 With `host:path`, Maccha runs `kiwix-search` and `zimdump` over SSH using noninteractive authentication. With a path such as `/path/to/wikipedia.zim`, Maccha runs both programs locally. Install the programs on the machine that holds the archive.
 
-The search tool suggests article titles. The read tool returns Markdown and gives the model a local file path for articles that exceed the 4 KiB preview.
+`wikipedia_search` returns article titles and Wikipedia URLs. `fetchURL` opens article URLs for the archive's Wikipedia edition from the ZIM and resolves relative article links to Wikipedia URLs. It returns Markdown by default and provides a local file path for articles that exceed the 4 KiB preview.
+
+Maccha infers the edition from a filename such as `wikipedia_ja_all_nopic_2026-06.zim`. For a renamed archive, the default edition is `ja`. Set `MACCHA_WIKIPEDIA_LANG` to override the edition.
