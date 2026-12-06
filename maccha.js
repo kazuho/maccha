@@ -173,17 +173,56 @@ runPython3.llm = {
   }
 };
 
+const webSearchRoutes = [
+  [/^(?:www\.)?google\.(?:com|[a-z]{2}|(?:co|com)\.[a-z]{2})$/, /^\/(?:search|webhp)?$/, 'q'],
+  [/^(?:www\.|cn\.)?bing\.com$/, /^\/(?:images\/|news\/|videos\/)?search$/, 'q'],
+  [/^(?:(?:www|html|lite)\.)?duckduckgo\.com$/, /^\/(?:html|lite)?$/, 'q'],
+  [/^search\.brave\.com$/, /^\/search$/, 'q'],
+  [/^(?:[a-z]{2}\.)?search\.yahoo\.(?:com|co\.jp)$/, /^\/search$/, 'p'],
+];
+
+function isWebSearchURL(url) {
+  const host = url.hostname.replace(/\.$/, '');
+  const route = url.pathname.replace(/\/$/, '') || '/';
+  return webSearchRoutes.some(([hostname, pathname, query]) =>
+    hostname.test(host) && pathname.test(route) && url.searchParams.has(query));
+}
+
 async function fetchURL(input) {
-  const resp = await fetch(input.url, { method: "GET" });
-  const contentType = resp.headers.get("content-type");
-  let body = await resp.text();
+  try {
+    let url = new URL(input.url);
+    let resp;
+    for (let redirects = 0; ; redirects++) {
+      if (isWebSearchURL(url)) {
+        return {error: wikipediaArchive
+          ? 'Web search engine results are blocked. Use wikipedia_search to find relevant articles, then read them with wikipedia_read. Use fetchURL to follow relevant links from those articles.'
+          : 'Web search engine results are blocked. Search Wikipedia for relevant articles, then use fetchURL to read those articles and follow relevant links.'};
+      }
 
-  if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
-    body = htmlToMarkdown(body);
+      resp = await fetch(url, {method: 'GET', redirect: 'manual'});
+      const location = resp.headers.get('location');
+      if (![301, 302, 303, 307, 308].includes(resp.status) || location === null) break;
+
+      await resp.body?.cancel();
+      if (redirects === 20) throw new Error('fetchURL exceeded the redirect limit');
+      url = new URL(location, url);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        throw new Error('fetchURL redirects must use HTTP or HTTPS');
+      }
+    }
+
+    const contentType = resp.headers.get("content-type");
+    let body = await resp.text();
+
+    if (input.asMarkdown && /^text\/html($|;)/i.test(contentType)) {
+      body = htmlToMarkdown(body);
+    }
+
+    const result = {status: resp.status, "content-type": contentType, body};
+    return input.asMarkdown ? await previewBody(result) : result;
+  } catch (error) {
+    return {error: error.cause?.message ?? error.message, code: error.cause?.code ?? error.code};
   }
-
-  const result = {status: resp.status, "content-type": contentType, body};
-  return input.asMarkdown ? previewBody(result) : result;
 }
 
 function htmlToMarkdown(html) {
@@ -226,7 +265,7 @@ async function previewBody(result) {
 }
 
 fetchURL.llm = {
-  description: "Fetches the given URL. In Markdown mode, large responses include a preview and a local file with the full output.",
+  description: "Fetches a specific page. Web search engine results are blocked. Search Wikipedia for relevant articles and use this tool to follow links from them. In Markdown mode, large responses include a preview and a local file with the full output.",
   parameters: {
     type: "object",
     properties: {
