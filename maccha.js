@@ -306,32 +306,39 @@ async function callLLMJson(body) {
     console.log('Model response:', JSON.stringify(r1.data, null, 2));
     const c1 = r1.data.choices[0];
 
-    let call;
+    let calls;
     if (c1.finish_reason === 'tool_calls' && c1.message.tool_calls?.length) {
-      // llama.cpp
-      call = c1.message.tool_calls[0]['function'];
+      calls = c1.message.tool_calls;
     } else if (c1.finish_reason === 'function_call') {
-      call = c1.message.function_call;
+      calls = [{ function: c1.message.function_call }];
     } else {
       finalContent = c1.message.content;
       break;
     }
-    const fn = call.name;
-    const args = JSON.parse(call.arguments || '{}');
 
-    console.log(`Calling function ${fn} with args:`, args);
-    const resObj = await functions[fn](args);
-    console.log(`Function ${fn} result:`, resObj);
+    const results = [];
+    for (const call of calls) {
+      const fn = call.function.name;
+      const args = JSON.parse(call.function.arguments || '{}');
+
+      console.log(`Calling function ${fn} with args:`, args);
+      const resObj = await functions[fn](args);
+      console.log(`Function ${fn} result:`, resObj);
+
+      const content = JSON.stringify(resObj);
+      results.push(c1.finish_reason === 'tool_calls'
+        ? { role: 'tool', tool_call_id: call.id, content }
+        : { role: 'function', name: fn, content });
+    }
 
     const randId = uuidv4();
     prefixes.push(`function-call:${randId}\n`);
 
-    const fnMsg = { role: 'function', name: fn, content: JSON.stringify(resObj) };
-
     if (c1.message.content == null)
       c1.message.content = "";
-    messageStore.set(randId, [c1.message, fnMsg]);
-    messages = [...messages, c1.message, fnMsg];
+    const exchange = [c1.message, ...results];
+    messageStore.set(randId, exchange);
+    messages = [...messages, ...exchange];
     continue;
   }
 
