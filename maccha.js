@@ -676,7 +676,14 @@ function formatToolProgress(name, args) {
     save_file: 'path',
     wikipedia_search: 'query',
   }[name];
-  const detail = args?.[argument];
+  let detail = args?.[argument];
+  if (name === 'fetchURL' && typeof detail === 'string') {
+    try {
+      detail = decodeURI(detail);
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+    }
+  }
   const text = typeof detail === 'string' ? `${name} ${detail}` : name;
   const line = text.replace(/\s+/g, ' ').trim();
   return line.length > 500 ? `${line.slice(0, 499)}…` : line;
