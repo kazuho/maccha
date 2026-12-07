@@ -542,6 +542,7 @@ async function callLLMJson(body, signal, onToolProgress) {
   let messages = body.messages || [];
   const prefixes = [];
   const toolCalls = [];
+  let previousFetchURL;
   let finalContent = '';
   let timings;
   const headers = {'Content-Type': 'application/json'};
@@ -633,7 +634,12 @@ async function callLLMJson(body, signal, onToolProgress) {
 
       console.log(`Calling function ${fn} with args:`, args);
       onToolProgress?.(formatToolProgress(fn, args));
-      const resObj = await functions[fn](args, signal);
+      const url = fn === 'fetchURL' ? args?.url : undefined;
+      const repeatedFetch = typeof url === 'string' && url === previousFetchURL;
+      const resObj = repeatedFetch
+        ? {status: 400, error: 'Duplicate fetch refused. The previous fetchURL call already requested this URL. Use the previous result or try a different approach.'}
+        : await functions[fn](args, signal);
+      if (fn === 'fetchURL') previousFetchURL = url;
       signal?.throwIfAborted();
       console.log(`Function ${fn} result:`, resObj);
       toolCalls.push({name: fn, arguments: args});
